@@ -75,42 +75,32 @@ def test_create_flowsheet_can_replace_when_requested(tmp_path):
     assert created == target.resolve()
     assert target.read_bytes() == TEMPLATE_PATH.read_bytes()
 
-def test_template_activates_only_build():
-    """Optional reusable phases must not impose a default execution order."""
-    source = TEMPLATE_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(source)
+def test_generated_template_has_current_wrapper():
+    """The template must pass the current structural checker without execution."""
+    spec = importlib.util.spec_from_file_location(
+        "template_wrapper_check", SKILL_DIRECTORY / "scripts" / "check_wrapper.py"
+    )
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    assert checker.validate_file(TEMPLATE_PATH) == []
 
-    functions = set()
-    decorated_steps = []
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.FunctionDef):
-            continue
+def test_template_only_constructs_an_empty_model():
+    """The scaffold has one build step and no implicit solving or process design."""
+    import runpy
+    from unittest.mock import patch
+    from idaes_fi import Steps
+    from pyomo.environ import Var, Constraint, Objective
 
-        functions.add(node.name)
-
-        for decorator in node.decorator_list:
-            if (
-                isinstance(decorator, ast.Call)
-                and isinstance(decorator.func, ast.Attribute)
-                and decorator.func.attr == "step"
-                and decorator.args
-                and isinstance(decorator.args[0], ast.Constant)
-            ):
-                decorated_steps.append(decorator.args[0].value)
-
-    expected_helpers = {
-        "set_solver",
-        "set_operating_conditions",
-        "set_scaling",
-        "solve_initial",
-        "set_autoscaling",
-        "add_costing",
-        "initialize_costing",
-        "setup_optimization",
-        "solve_optimization",
-    }
-
-    assert 'FS = FlowsheetRunner(steps=("build",))' in source
-    assert decorated_steps == ["build"]
-    assert expected_helpers <= functions
+    with patch("idaes_fi.api.init_report_db", return_value=None):
+        namespace = runpy.run_path(str(TEMPLATE_PATH))
+    runner = namespace["runner"]
+    assert runner.steps == [Steps.build]
+    assert runner.main is namespace["main"]
+    model = namespace["build_model"]()
+    assert model.fs is not None
+    for component in (Var, Constraint, Objective):
+        assert not list(model.component_data_objects(component))
+    tree = ast.parse(TEMPLATE_PATH.read_text(encoding="utf-8"))
+    assert not any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "solve" for node in ast.walk(tree))

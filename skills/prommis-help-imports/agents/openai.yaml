@@ -7,5 +7,5 @@
 
 interface:
   display_name: "PrOMMiS Help Imports"
-  short_description: "Find exact PSE model import statements"
-  default_prompt: "Use $prommis-help-imports to find the exact import statement for the specified PrOMMiS, IDAES, WaterTAP, Pyomo, or Flowsheet Inspector symbol."
+  short_description: "Find and verify imports in the project environment"
+  default_prompt: "Use $prommis-help-imports to find and verify the imports needed for my code in the selected Python environment."

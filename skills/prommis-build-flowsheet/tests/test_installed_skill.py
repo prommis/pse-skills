@@ -28,7 +28,7 @@ def test_installed_skill_contains_required_resources():
         "scripts/get_imports.py",
         "scripts/verify_file_imports.py",
         "references/model-discovery.md",
-        "references/wrapper-integrity.md",
+        "references/inspector-integration.md",
         "references/recycle-building.md",
         "references/validation.md",
     )

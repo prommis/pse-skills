@@ -2,7 +2,8 @@
 """Verify that expected imports occur exactly once in a Python file.
 
 Usage:
-    python verify_file_imports.py FILE MODULE CLASS [MODULE CLASS ...]
+    python verify_file_imports.py FILE MODULE SYMBOL [MODULE SYMBOL ...]
+Use "SYMBOL as ALIAS" as one argument to check an aliased import.
 
 The target file is parsed but never executed, so this check cannot build or
 solve a flowsheet as a side effect.
@@ -26,7 +27,7 @@ def verify_file_imports(
     file_path: str | Path,
     expected_imports: Sequence[tuple[str, str]],
 ) -> None:
-    """Verify syntax and exact, unaliased, top-level imports in file_path."""
+    """Verify syntax and exact top-level from-import bindings in file_path."""
     path = Path(file_path)
     if not path.is_file():
         raise ImportVerificationError(f"File not found: {path}")
@@ -34,9 +35,9 @@ def verify_file_imports(
         raise ImportVerificationError("At least one expected import is required.")
 
     try:
-        source = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as err:
-        raise ImportVerificationError(f"File is not valid UTF-8: {path}") from err
+        source = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as err:
+        raise ImportVerificationError(f"Cannot read {path}: {err}") from err
 
     try:
         tree = ast.parse(source, filename=str(path))
@@ -51,8 +52,10 @@ def verify_file_imports(
         if not isinstance(node, ast.ImportFrom) or node.level != 0 or node.module is None:
             continue
         for imported_name in node.names:
-            if imported_name.asname is None:
-                counts[(node.module, imported_name.name)] += 1
+            binding = imported_name.name
+            if imported_name.asname is not None:
+                binding += f" as {imported_name.asname}"
+            counts[(node.module, binding)] += 1
 
     problems = []
     for module_name, class_name in expected_imports:
@@ -76,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
         "expected",
         nargs="+",
         metavar="MODULE_OR_CLASS",
-        help="One or more MODULE CLASS pairs",
+        help='One or more MODULE SYMBOL pairs. Quote "SYMBOL as ALIAS" for aliases.',
     )
     return parser
 
@@ -94,7 +97,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Verification failed: {err}", file=sys.stderr)
         return 1
 
-    print(f"Verified {len(expected_imports)} import(s) in {args.file}.")
+    print(f"Verified {len(expected_imports)} import binding(s) in {args.file}.")
+    print("Static check only. Package availability and runtime name usage were not verified.")
     return 0
 
 
