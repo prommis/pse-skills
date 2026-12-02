@@ -15,15 +15,15 @@ Portable Agent Skills for process systems engineering workflows built with
 
 ## Available skills
 
-- [`prommis-build-flowsheet`](skills/prommis-build-flowsheet/) — Build or incrementally extend wrapped PrOMMiS, IDAES, and WaterTAP flowsheets from plain-English process descriptions.
-- [`prommis-wrap`](skills/prommis-wrap/) — Prepare an existing flowsheet for Flowsheet Inspector.
-- [`prommis-change-value`](skills/prommis-change-value/) — Change an operating-condition or parameter value in a flowsheet.
-- [`prommis-help-imports`](skills/prommis-help-imports/) — Resolve imports from installed PrOMMiS, IDAES, WaterTAP, Pyomo, and Flowsheet Inspector packages.
-- [`prommis-explain-diagnostics`](skills/prommis-explain-diagnostics/) — Run and explain IDAES, IPOPT, and flowsheet diagnostics.
+- [`prommis-build-flowsheet`](skills/prommis-build-flowsheet/): Build or extend PrOMMiS, IDAES, and WaterTAP flowsheets from process descriptions, with Inspector integration. Supports progressive additions, guided stages, and end-to-end builds.
+- [`prommis-wrap`](skills/prommis-wrap/): Add Flowsheet Inspector integration to an existing PrOMMiS or IDAES flowsheet while preserving its calculations.
+- [`prommis-change-value`](skills/prommis-change-value/): Change existing operating inputs, checking the effective assignment, units, and scope.
+- [`prommis-help-imports`](skills/prommis-help-imports/): Find and verify imports in the selected Python environment and investigate import failures.
+- [`prommis-explain-diagnostics`](skills/prommis-explain-diagnostics/): Explain errors and diagnostic results, collecting fresh evidence when needed. Explaining supplied output does not require a new model run.
 
 ## Getting started
 
-Install a current [Node.js LTS release](https://nodejs.org/), which includes `npm` and `npx`.
+Install a current [Node.js LTS release](https://nodejs.org/) that meets the [skills CLI requirements](https://github.com/vercel-labs/skills#install-a-skill). Node.js includes `npm` and `npx`.
 
 Install all skills globally and select the target agents interactively:
 
@@ -41,7 +41,7 @@ Agent Skills and scientific modeling software are installed separately. See the
 [complete setup guide](docs/getting-started.md) for installation options, Python
 environment requirements, solver setup, and verification commands.
 
-Because this repository is currently private, users must have access to the repository and be authenticated with GitHub.
+If repository access is restricted, use an account with access and configure Git authentication as described in the setup guide.
 
 ## Updating
 
@@ -52,6 +52,8 @@ npx skills update -g
 ```
 
 Rerun the installation command with `--skill '*'` when new skills have been added to the repository.
+
+For local development, see [testing local skill changes](docs/getting-started.md#6-test-local-skill-changes) to confirm the agent reads the edited repository files.
 
 ## Repository structure
 

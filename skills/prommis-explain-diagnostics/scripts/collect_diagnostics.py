@@ -9,7 +9,8 @@
 """Collect runtime evidence from a FlowsheetRunner-wrapped flowsheet.
 
 This command records facts and raw output. It does not diagnose root causes,
-change the model, or choose a fix.
+edit the flowsheet source or choose a fix. Importing and running the target
+executes Python code and may write files or history.
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ def _exception_record(error: BaseException) -> dict[str, Any]:
         "module": type(error).__module__,
         "type": type(error).__name__,
         "message": _text(error),
-        "traceback": traceback.format_exc(),
+        "traceback": "".join(traceback.format_exception(error)),
     }
 
 
@@ -132,41 +133,14 @@ def _import_target(path: Path) -> Any:
     return module
 
 
-def _has_public_attribute(value: Any, name: str) -> bool:
-    try:
-        inspect.getattr_static(value, name)
-        return True
-    except AttributeError:
-        return False
-
-
 def _looks_like_runner(value: Any) -> bool:
-    if inspect.isclass(value):
-        return False
-    try:
-        run_steps = getattr(value, "run_steps")
-    except Exception:
-        return False
+    from idaes_fi import FlowsheetRunner
 
-    has_step_listing = any(
-        callable(getattr(value, name, None))
-        for name in ("get_defined_steps", "list_steps")
-    )
-    return (
-        callable(run_steps)
-        and has_step_listing
-        and _has_public_attribute(value, "model")
-        and _has_public_attribute(value, "results")
-    )
+    return isinstance(value, FlowsheetRunner)
 
 
 def _defined_steps(runner: Any) -> list[str]:
-    getter = getattr(runner, "get_defined_steps", None)
-    if not callable(getter):
-        getter = getattr(runner, "list_steps", None)
-    if not callable(getter):
-        return []
-    return [_text(step) or "" for step in getter()]
+    return [str(step) for step in runner.steps]
 
 
 def _runner_candidates(module: Any) -> list[dict[str, Any]]:
@@ -246,7 +220,7 @@ def _default_solver_probe() -> dict[str, Any]:
 def _result_is_present(results: Any) -> bool:
     if results is None:
         return False
-    if isinstance(results, Mapping):
+    if isinstance(results, (Mapping, list, tuple)):
         return bool(results)
     return True
 
@@ -255,6 +229,11 @@ def _solver_result_record(results: Any) -> dict[str, Any]:
     if not _result_is_present(results):
         return {"present": False}
 
+    if isinstance(results, (list, tuple)):
+        return {
+            "present": True,
+            "results": [_solver_result_record(item) for item in results],
+        }
     record = {"present": True}
     solver = getattr(results, "solver", None)
     if solver is None:
@@ -299,52 +278,97 @@ def _suggested_methods(output: str, toolbox: Any) -> list[str]:
     return suggestions
 
 
-def _prepare_runner_output_capture(runner: Any) -> dict[str, Any]:
-    """Use the collector's capture instead of the runner's optional capture action.
+def _failure_record(step: str | None, error: BaseException) -> dict[str, Any]:
+    """Classify the failing boundary, not an inferred model root cause."""
+    from idaes_fi import Steps
+    from idaes_fi.common import is_solve_step
 
-    Some FlowsheetRunner versions can mask the original step exception while
-    flushing their solver-output action. The collector already captures stdout
-    and stderr for the whole run, so removing that action through the public
-    runner API avoids duplicate capture and preserves the original exception.
-    """
-
-    get_action = getattr(runner, "get_action", None)
-    remove_action = getattr(runner, "remove_action", None)
-    if not callable(get_action) or not callable(remove_action):
-        return {"removed": False, "reason": "Runner has no public action API."}
-
-    try:
-        from idaes_fi.structfs.fsrunner import ActionNames
-
-        action_name = ActionNames.SOLVER_OUTPUT.value
-    except (ImportError, AttributeError):
-        return {
-            "removed": False,
-            "reason": "Installed runner does not expose a solver-output action name.",
-        }
-
-    try:
-        action = get_action(action_name)
-    except KeyError:
-        return {"removed": False, "reason": "No solver-output action is installed."}
-
-    remove_action(action_name)
-    return {
-        "removed": True,
-        "action_name": action_name,
-        "action_type": type(action).__name__,
-    }
+    frames = traceback.extract_tb(error.__traceback__)
+    reporting = any(
+        "/idaes_fi/actions/" in frame.filename.replace("\\", "/")
+        and frame.name in {"after_step", "after_run", "report"}
+        for frame in frames
+    )
+    if reporting:
+        category = "reporting"
+    elif step == Steps.build:
+        category = "build"
+    elif step in (Steps.initialize, Steps.initialize_costing):
+        category = "initialization"
+    elif step and is_solve_step(step):
+        category = "solve"
+    else:
+        category = "unknown"
+    return {"step": step, "category": category, "exception": _exception_record(error)}
 
 
-def _run_kwargs(arguments: argparse.Namespace) -> dict[str, Any]:
-    # FlowsheetRunner places its configured tee value in the public Context.
-    # Pass only supported step-boundary arguments to run_steps().
-    kwargs: dict[str, Any] = {}
-    for name in ("first", "last", "before", "after"):
-        value = getattr(arguments, name)
-        if value is not None:
-            kwargs[name] = value
-    return kwargs
+def _attach_observer(runner: Any, evidence: dict[str, Any]) -> None:
+    """Observe public action hooks without replacing Inspector's actions."""
+    from idaes_fi.action_base import Action
+
+    class DiagnosticEvidence(Action):
+        def __init__(self, owner, state):
+            super().__init__(owner)
+            self.state = state
+
+        def before_step(self, step_name):
+            self.state["current_step"] = step_name
+            self.state["steps_started"].append(step_name)
+
+        def after_step(self, step_name):
+            self.snapshot(step_name)
+            self.state["steps_completed"].append(step_name)
+
+        def snapshot(self, step_name):
+            # Read results separately from the model. A failed result read must
+            # not prevent the collector from inspecting an available model.
+            try:
+                results = self._runner.solve_result
+                if results:
+                    entry = {
+                        "step": step_name,
+                        "step_visit": len(self.state["steps_started"]),
+                        "attempts": [_solver_result_record(item) for item in results],
+                    }
+                    groups = self.state["solve_results"]
+                    if groups and groups[-1]["step_visit"] == entry["step_visit"]:
+                        groups[-1] = entry
+                    else:
+                        groups.append(entry)
+            except Exception as error:
+                self.state["collection_errors"].append(_exception_record(error))
+
+        def step_failed(self, step_name, err):
+            self.state["failures"].append(_failure_record(step_name, err))
+            self.snapshot(step_name)
+
+        def after_run(self):
+            self.state["after_run_reached"] = True
+
+        def report(self):
+            return self.state
+
+    runner.add_action(DiagnosticEvidence, evidence)
+
+
+def _warning_count(record: dict[str, Any] | None) -> int | None:
+    if not record or record.get("status") != "ok":
+        return None
+    match = re.search(r"^\s*(\d+) WARNINGS\b", record.get("stdout", ""), re.MULTILINE)
+    return int(match.group(1)) if match else None
+
+
+def _numerical_ready(model: Any) -> bool:
+    from pyomo.environ import Constraint
+    from pyomo.core.expr.visitor import identify_variables
+
+    return all(
+        variable.value is not None
+        for constraint in model.component_data_objects(
+            Constraint, active=True, descend_into=True
+        )
+        for variable in identify_variables(constraint.body, include_fixed=True)
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -359,21 +383,25 @@ def _parser() -> argparse.ArgumentParser:
         "--runner", help="Module variable name when more than one runner is present"
     )
     parser.add_argument(
-        "--skip-run", action="store_true", help="Discover the runner without executing steps"
+        "--skip-run",
+        action="store_true",
+        help="Import and discover runners only. Import-time code still executes.",
     )
-    start_group = parser.add_mutually_exclusive_group()
-    start_group.add_argument("--first", help="First runner step to execute")
-    start_group.add_argument("--after", help="Begin after this runner step")
-    end_group = parser.add_mutually_exclusive_group()
-    end_group.add_argument("--last", help="Last runner step to execute")
-    end_group.add_argument("--before", help="Stop before this runner step")
+    parser.add_argument(
+        "--last-step", "--last", dest="last_step", help="Stop after this named step"
+    )
+    parser.add_argument(
+        "--write-history",
+        action="store_true",
+        help="Keep the selected runner's database reporting enabled during execution",
+    )
     parser.add_argument(
         "--numerical",
         choices=("auto", "yes", "no"),
         default="auto",
         help=(
-            "Run numerical diagnostics automatically on any retained model, "
-            "force them when a model exists, or never"
+            "auto: use structural findings, recorded solves, and available values; "
+            "yes: attempt the full report on any retained model; no: skip numerical checks"
         ),
     )
     parser.add_argument(
@@ -398,6 +426,30 @@ def _parser() -> argparse.ArgumentParser:
 
 def _finish_report(report: dict[str, Any], started: float) -> dict[str, Any]:
     report["elapsed_seconds"] = round(time.perf_counter() - started, 6)
+    runner = report.get("runner") or {}
+    evidence = runner.get("evidence") or {}
+    diagnostics = report.get("diagnostics") or {}
+    report["summary"] = {
+        "outcome": report["outcome"],
+        "execution_status": runner.get("execution_status", "not_run"),
+        "model_present": runner.get("model_present", False),
+        "completed_steps": evidence.get("steps_completed", []),
+        "failures": [
+            {
+                "step": item["step"],
+                "category": item["category"],
+                "message": item["exception"]["message"],
+            }
+            for item in evidence.get("failures", [])
+        ],
+        "collection_errors": [
+            {"phase": phase["name"], "message": phase["exception"]["message"]}
+            for phase in report["phases"] if phase.get("exception")
+        ],
+        "solver_results_present": report["solver_result"]["present"],
+        "diagnostics_status": diagnostics.get("status", "not_run"),
+        "evidence_scope": diagnostics.get("evidence_scope"),
+    }
     return report
 
 
@@ -405,7 +457,7 @@ def collect(arguments: argparse.Namespace) -> dict[str, Any]:
     started = time.perf_counter()
     target = Path(arguments.flowsheet).expanduser().resolve()
     report: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "collector": "collect_diagnostics",
         "target": str(target),
         "runtime": _runtime_record(),
@@ -415,6 +467,10 @@ def collect(arguments: argparse.Namespace) -> dict[str, Any]:
         "solver_probe": None,
         "solver_result": {"present": False},
         "diagnostics": None,
+        "execution_notice": (
+            "Target import and execution may write files. Disabling runner database "
+            "reporting applies after import and does not undo import-time side effects."
+        ),
     }
 
     if not target.is_file():
@@ -455,47 +511,98 @@ def collect(arguments: argparse.Namespace) -> dict[str, Any]:
         return _finish_report(report, started)
 
     runner = selected["object"]
-    capture_setup_phase, capture_setup = _capture(
-        "runner_output_capture_setup",
-        lambda: _prepare_runner_output_capture(runner),
-    )
-    report["phases"].append(capture_setup_phase)
-    report["runner"]["output_capture_setup"] = capture_setup
-    run_kwargs = _run_kwargs(arguments)
-    report["runner"]["run_request"] = {
-        "skip_run": bool(arguments.skip_run),
-        "arguments": run_kwargs,
+    if arguments.skip_run:
+        report["outcome"] = "discovered_only"
+        return _finish_report(report, started)
+
+    evidence = {
+        "current_step": None,
+        "steps_started": [],
+        "steps_completed": [],
+        "solve_results": [],
+        "failures": [],
+        "collection_errors": [],
+        "after_run_reached": False,
     }
 
-    run_phase = None
-    if not arguments.skip_run:
-        run_phase, _ = _capture(
-            "runner_execution", lambda: runner.run_steps(**run_kwargs)
-        )
-        report["phases"].append(run_phase)
+    def configure_runner():
+        last_step = arguments.last_step or runner.last_step
+        if last_step is not None and last_step not in runner.steps:
+            raise ValueError(f"Unknown last step: {last_step}")
+        if not callable(runner.main):
+            raise ValueError("The selected runner has no callable main function")
+        if not arguments.write_history:
+            runner.report_db_off()
+        runner.last_step = last_step
+        _attach_observer(runner, evidence)
+        return {
+            "last_step": last_step,
+            "database_reporting_enabled": runner.report_db is not None,
+        }
 
-    def runner_state() -> tuple[Any, Any, Any, Any]:
-        return (
-            runner.model,
-            runner.results,
-            getattr(runner, "failed", None),
-            getattr(runner, "failed_actions", None),
-        )
+    config_phase, run_request = _capture("runner_configuration", configure_runner)
+    report["phases"].append(config_phase)
+    report["runner"]["run_request"] = run_request
+    if config_phase["status"] != "ok":
+        report["outcome"] = "runner_configuration_failed"
+        return _finish_report(report, started)
 
-    state_phase, state = _capture("runner_state", runner_state)
-    report["phases"].append(state_phase)
-    if state_phase["status"] == "ok":
-        model, results, runner_failed, failed_actions = state
-    else:
-        model, results, runner_failed, failed_actions = None, None, None, None
+    def execute_runner():
+        try:
+            return runner.run_flowsheet()
+        except Exception as error:
+            evidence["failures"].append(_failure_record(evidence["current_step"], error))
+            raise
 
+    run_phase, _ = _capture("runner_execution", execute_runner)
+    report["phases"].append(run_phase)
+
+    def read_state(name):
+        phase, value = _capture(f"runner_{name}", lambda: getattr(runner, name))
+        report["phases"].append(phase)
+        return value
+
+    model = read_state("model")
+    current_results = read_state("solve_result")
+    runner_report = read_state("report")
     report["runner"]["model_present"] = model is not None
-    report["runner"]["reported_failed"] = _json_value(runner_failed)
-    report["runner"]["failed_actions"] = _json_value(failed_actions)
-    report["solver_result"] = _solver_result_record(results)
-    run_failed = run_phase is not None and (
-        run_phase["status"] == "error" or runner_failed is True
+    report["runner"]["evidence"] = evidence
+    report["runner"]["report"] = _json_value(runner_report)
+    # Retain the final step's raw results even if reporting failed before our
+    # observer ran. Do not pretend this fallback has a confirmed step identity.
+    result_phase, retained_results = _capture(
+        "solver_result_extraction", lambda: _solver_result_record(current_results)
     )
+    report["phases"].append(result_phase)
+    report["solver_result"] = {
+        "present": bool(
+            evidence["solve_results"]
+            or (retained_results and retained_results.get("present"))
+        ),
+        "by_step": evidence["solve_results"],
+        "retained_results": retained_results,
+    }
+    run_failed = run_phase["status"] == "error" or bool(evidence["failures"])
+    completed = evidence["steps_completed"]
+    requested_last = run_request["last_step"]
+    if run_failed:
+        execution_status = "failed"
+    elif requested_last is not None:
+        execution_status = (
+            "stopped_at_requested_step"
+            if requested_last in completed
+            else "requested_step_not_reached"
+        )
+    elif evidence["after_run_reached"] and isinstance(runner_report, Mapping):
+        execution_status = "completed"
+    else:
+        execution_status = "unknown"
+    report["runner"]["execution_status"] = execution_status
+    scope = {
+        "failed": "partial_model_after_failed_run",
+        "stopped_at_requested_step": "model_at_requested_step",
+        "completed": "model_after_completed_run",
+    }.get(execution_status, "model_with_unconfirmed_execution_scope")
 
     if model is None:
         report["diagnostics"] = {
@@ -509,11 +616,7 @@ def collect(arguments: argparse.Namespace) -> dict[str, Any]:
             "numerical": None,
             "suggested_methods": [],
             "follow_up": None,
-            "evidence_scope": (
-                "partial_model_after_failed_run"
-                if run_failed
-                else "completed_model"
-            ),
+            "evidence_scope": scope,
         }
 
         def create_toolbox() -> Any:
@@ -547,12 +650,26 @@ def collect(arguments: argparse.Namespace) -> dict[str, Any]:
                 }
 
             run_numerical = arguments.numerical != "no"
-            if run_numerical and run_failed:
+            structural_warnings = _warning_count(diagnostics["structural"])
+            diagnostics["structural_warning_count"] = structural_warnings
+            full_numerical = arguments.numerical == "yes"
+            if (
+                arguments.numerical == "auto"
+                and structural_warnings == 0
+                and report["solver_result"]["present"]
+            ):
+                readiness_phase, ready = _capture(
+                    "numerical_readiness", lambda: _numerical_ready(model)
+                )
+                report["phases"].append(readiness_phase)
+                full_numerical = readiness_phase["status"] == "ok" and ready
+            if run_numerical and not full_numerical:
                 partial_checks: dict[str, Any] = {
-                    "status": "partial_checks_collected",
+                    "status": "focused_checks_collected",
                     "reason": (
-                        "The full numerical report was not run on the partial "
-                        "model. Safe focused checks were run instead."
+                        "Automatic full numerical checks require a warning-free "
+                        "structural report, recorded solve evidence, and populated "
+                        "variables in active constraints. Focused state checks were used."
                     ),
                 }
                 for key, method_name, phase_name in (
@@ -660,16 +777,22 @@ def collect(arguments: argparse.Namespace) -> dict[str, Any]:
                             **follow_up_phase,
                         }
 
-            diagnostics["status"] = "collected"
-            diagnostics["timing"] = (
-                "without_runner_execution"
-                if arguments.skip_run
-                else "after_requested_runner_execution"
+            diagnostics["status"] = (
+                "collected_with_errors"
+                if any(
+                    phase["status"] == "error"
+                    for phase in report["phases"]
+                    if phase["name"].startswith("diagnostics_")
+                )
+                else "collected"
             )
+            diagnostics["timing"] = "after_requested_runner_execution"
             report["diagnostics"] = diagnostics
 
     if run_failed:
         report["outcome"] = "run_failed_with_evidence"
+    elif execution_status in {"unknown", "requested_step_not_reached"}:
+        report["outcome"] = execution_status
     else:
         report["outcome"] = "collected"
     return _finish_report(report, started)
@@ -688,7 +811,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not arguments.quiet:
         print(encoded)
-    return 0
+    return 0 if report["outcome"] in {"collected", "discovered_only"} else 1
 
 
 if __name__ == "__main__":

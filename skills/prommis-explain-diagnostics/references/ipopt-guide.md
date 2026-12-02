@@ -5,104 +5,67 @@ University of California, through Lawrence Berkeley National Laboratory, et al. 
 Please see the files COPYRIGHT.md and LICENSE.md for full copyright and license information.
 -->
 
-# IPOPT Result Guide
+# IPOPT result guide
 
-Use this guide after a run produces a structured solver result or positively identified IPOPT log. Show the user only the final result needed for the next decision; retain the complete log internally.
+Use this guide for an identified IPOPT log or results known to come from IPOPT. For another solver, preserve its name and exact result and consult its documentation when interpretation is needed. Do not assume IPOPT from a generic Pyomo status alone.
 
-## Source priority
+## Identify the relevant solve
 
-Prefer the structured Pyomo result:
+A flowsheet may solve during initialization, costing, and optimization, with several attempts in one step. Associate each result with its step and attempt when that information is available.
 
-```python
-from pyomo.opt import check_optimal_termination
+- Read `solver_result.by_step` for the collector's recorded groups and their `attempts`.
+- Each attempt can include `status`, `termination_condition`, `message`, and `check_optimal_termination`. Nested result collections have a `results` list.
+- `solver_result.retained_results` may duplicate the final recorded step or contain results recovered after reporting failed. Do not count it as another solve or assign a step without evidence.
+- Match console output to the same attempt before comparing it with a structured result. If a log contains several solves and the association is unclear, say so.
 
-ok = check_optimal_termination(results)
-status = results.solver.status
-termination = results.solver.termination_condition
-message = results.solver.message
-```
+Start with the solve relevant to the user's question. An earlier successful initialization solve does not establish that optimization succeeded. A later successful solve also does not explain an earlier failure by itself.
 
-Use the exact IPOPT `EXIT:` line as supporting evidence when captured. If structured and console results differ, report both and do not silently choose one.
+## Read status without overstating success
 
-## User-facing result translations
+Prefer the structured Pyomo result when available, with the matching IPOPT termination message as supporting evidence. If they disagree, report the discrepancy and check that both describe the same attempt.
 
-### Optimal solution
+`check_optimal_termination` evaluates a solver result. A true result supports successful termination for that solve. A false result does not identify the reason, so read the termination condition. A missing value, missing solver section, or `optimality_check_error` means the collector could not establish that conclusion.
 
-Examples include `optimal` and `EXIT: Optimal Solution Found`.
+Keep these outcomes separate:
 
-```text
-What this means: The flowsheet solved successfully.
-```
+- Execution completed: the runner finished its work and reporting.
+- This solve succeeded: its result reports successful solver termination.
+- Diagnostics completed: the requested checks produced usable evidence.
 
-Continue with DiagnosticsToolbox. A successful solve does not erase diagnostic warnings.
+None of these alone establishes the other two. Do not call the whole flowsheet successful based on one solver result or the collector's exit code.
 
-### Local infeasibility
+## Explain common outcomes
 
-Example: `EXIT: Converged to a point of local infeasibility. Problem may be infeasible.`
+Use the exact observed status or termination message alongside a short explanation. These examples are not an exhaustive list.
 
-```text
-What this means: The flowsheet ran, but it could not find values that satisfy all active equations and bounds.
-```
+| Outcome | Plain meaning |
+|---|---|
+| Optimal termination | This solve met the requested convergence tolerances. For nonlinear optimization, this generally establishes a local result, not a global optimum. |
+| Acceptable-level termination | IPOPT met its acceptable tolerances rather than the stricter requested tolerances. Preserve that distinction. |
+| Local infeasibility | This attempt ended at an infeasible point. That does not prove no feasible solution exists elsewhere. |
+| Iteration or time limit | The allowed work ended before successful termination was established. Useful partial values may remain. |
+| Restoration failure | IPOPT could not complete its feasibility-recovery process. This message alone does not identify the cause. |
+| Invalid numerical evaluation | An expression or derivative could not be evaluated correctly. Use the reported expression and values to investigate the cause. |
+| Unfamiliar termination | State the exact result and explain only what the available evidence establishes. Check the relevant documentation when needed. |
 
-Next check: use the installed DiagnosticsToolbox report, prioritizing variables at/outside bounds and structural warnings before large residuals.
+## When results are missing
 
-### Maximum iterations
+Distinguish a known failure before the relevant solve from a missing recorded result. The wrapper may not have stored a result, the solver may have raised an exception, or later reporting may have failed. Do not conclude that no solver ran solely because the result field is empty.
 
-Example: `EXIT: Maximum Number of Iterations Exceeded`.
+Use the available exception, log, and source to explain what is known. If no usable solver evidence exists, say that the solver outcome is unknown. Initialization may have called a solver even when the main solve step was never reached.
 
-```text
-What this means: The flowsheet stopped before finding a solution.
-```
+## Choose a focused next check
 
-Next check: inspect DiagnosticsToolbox for extreme values, scaling warnings, bounds, and large residuals before proposing a larger iteration limit.
+Use findings from the same model state to choose the next action. For example, an invalid evaluation can justify inspecting its expression, while a limit termination can justify checking progress and scaling. Neither result automatically justifies changing solver settings.
 
-### Restoration failed
+Inspect iteration details only when they answer a specific question. Stalled constraint violations, restoration activity, or small steps can guide investigation, but they do not prove a root cause. Keep full iteration tables out of the explanation unless they are relevant or requested.
 
-Example: `EXIT: Restoration Failed`.
+Connect any proposed change in iteration limits, tolerances, or scaling to evidence and the intended solution requirements. Do not relax requirements merely to obtain a success label. After an approved change, compare the same solve and relevant diagnostic findings, including any later stages that remain unverified.
 
-```text
-What this means: The flowsheet could not recover a set of values that satisfies its equations.
-```
+## Sources
 
-Next check: run structural diagnostics first, then inspect bounds and evaluation errors from the retained state.
+Consult the relevant section when the observed result needs clarification:
 
-### Evaluation error
-
-Examples include `EXIT: Error in AMPL Evaluation` or an IPOPT evaluation failure.
-
-```text
-What this means: A calculation received an invalid value, such as division by zero or a logarithm of a nonpositive number.
-```
-
-Next check: `display_potential_evaluation_errors()` when recommended and available, followed by the variables used by the reported expressions.
-
-### Other or unfamiliar termination
-
-Show the exact structured status, termination condition, and message. Explain only what those values establish. Do not convert an unfamiliar result into one of the common categories above.
-
-## Iteration-log clues
-
-Do not show the iteration table unless the user asks. Internally, it can help select a check:
-
-- constraint violation that stops improving can justify checking bounds and large residuals;
-- restoration iterations justify structural and evaluation-error checks;
-- persistent regularization can justify structural or scaling diagnostics;
-- repeated tiny steps or many line searches can justify bounds, extreme-value, or scaling checks.
-
-These patterns are clues, not proof of a root cause. Use DiagnosticsToolbox to locate components.
-
-## Solver options
-
-Do not use `max_iter`, tolerances, or scaling options as the first fix. Confirm the installed option, connect it to observed evidence, offer it as one explicit change, and verify before/after results.
-
-## Presentation rule
-
-Use:
-
-```text
-Solver output:
-[exact EXIT line, or structured status and termination]
-What this means: [one short translation]
-```
-
-Never bury the final result in the full IPOPT table.
+- [IPOPT output reference](https://coin-or.github.io/Ipopt/OUTPUT.html): termination meanings and iteration fields.
+- [Pyomo optimal-termination check](https://pyomo.readthedocs.io/en/stable/api/pyomo.opt.results.solver.check_optimal_termination.html): interpretation of structured solver results. Use the installed interface when versions differ.
+- [Flowsheet Inspector API](https://github.com/prommis/flowsheet-inspector-lib/blob/main/docs/api.md): recording multiple solve results within and across steps.

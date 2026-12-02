@@ -1,6 +1,6 @@
 ---
 name: prommis-explain-diagnostics
-description: "Run a named wrapped PrOMMiS, IDAES, or WaterTAP flowsheet, or a wrapped Pyomo model; capture its IPOPT and IDAES DiagnosticsToolbox results; explain the important findings in plain language; and guide the user through one diagnostic or fix at a time. Use when a user asks to diagnose a model, investigate an IPOPT failure or infeasible solve, understand DiagnosticsToolbox warnings, or continue a diagnostic next step."
+description: "Investigates PrOMMiS, IDAES, WaterTAP, and Pyomo flowsheet failures and explains diagnostic evidence in plain language. Use when diagnosing a flowsheet, investigating an error or infeasible solve, interpreting solver messages or DiagnosticsToolbox findings, or continuing an investigation."
 metadata:
   author: "Tanushree Subramanian"
 license: LICENSE.md
@@ -15,164 +15,54 @@ Please see the files COPYRIGHT.md and LICENSE.md for full copyright and license 
 
 # PrOMMiS Explain Diagnostics
 
-Run the flowsheet first, extract the useful solver and diagnostic evidence, and walk the user through one issue at a time in simple language. Keep commands, environment setup, and raw diagnostic detail internal.
+Help the user understand the relevant failure or finding and identify a useful next action. Adapt the depth of investigation to their request, available evidence, and existing authorization.
 
-## Core interaction
+## Understand the request
 
-For a named flowsheet, use this user-facing sequence:
+- Infer the desired outcome from the message and conversation. An explanation, investigation, and fix can require different amounts of work. Do not require the user to choose a mode.
+- Use supplied errors, logs, source, and previous findings first. Use a known file path directly. Ask only when missing information changes the next action, such as an ambiguous target, runner, or physical specification.
+- Respect execution and editing limits. Importing or running a flowsheet can write files or history. An explanation request does not by itself authorize edits or require execution.
 
-1. **Stage 1 — Running:** say which diagnostics skill is being used and that the flowsheet is running.
-2. **Stage 2 — What happened:** say where the run stopped or whether it solved, explain that in one sentence, and show the highest-priority issue first.
-3. **Stage 3 — Next step:** state the one action that needs attention and ask one clear question.
-4. **After a change:** rerun the complete flowsheet, say whether the issue is fixed, and continue to the next issue only when needed.
+## Choose the next useful check
 
-Keep the explanation short. Show the main component, current value, allowed range, and source line when available. Summarize secondary warnings without letting them distract from the main issue.
+1. Inspect the evidence relevant to the question. A Python or reporting error is useful diagnostic evidence even when no solver result exists.
+2. If fresh runtime evidence is needed and within scope, use the collector with the known compatible interpreter and a relevant stopping point. Read the execution guide for its commands and limitations. Do not inspect every environment or require a full run for every question.
+3. Read the report summary, then the evidence behind the relevant finding. Distinguish execution status, solver termination, reporting failures, and diagnostic collection errors. Preserve uncertainty when evidence is missing.
+4. Choose a follow-up only when it will confirm or rule out a remaining explanation. Use an existing component finding before requesting another check that would repeat it.
 
-Do not replace this loop with a source-gate rejection when a named flowsheet stops before IPOPT. Explain which phase stopped the run, use any retained model for structural and numerical diagnostics, and state clearly when no IPOPT result exists.
+The collector requires the current FlowsheetRunner integration. If it cannot run the supplied file, explain that limitation and use available source or output. Do not rewrite the flowsheet or install packages as an implicit diagnostic step.
 
-## Stage 1 — run the flowsheet
+## Communicate systematically
 
-Read `references/evidence-routing-guide.md` and `references/step-runner-guide.md`.
+For an investigation, briefly state what will be checked and why before starting. For a simple explanation, answer directly.
 
-An explicit request to diagnose a named flowsheet authorizes one complete local, read-only run. Do not ask for permission again. Announce:
+Present the useful finding in this order, adapting the wording to the request:
 
-> Stage 1: running the flowsheet.
-> I’m using the PrOMMiS diagnostics skill to run [filename] and explain what is stopping it.
+1. **What happened:** identify the relevant operation, step, or component and the supporting evidence.
+2. **What it means:** explain the consequence in plain language. Separate confirmed observations from suspected causes.
+3. **Next action, if needed:** explain one useful check or proposed correction. Ask a clear question only when a decision or additional authorization is needed.
 
-Resolve a unique target and select a compatible installed Python interpreter from workspace and import evidence. Do not expose environment discovery unless it blocks the run.
+Include values, bounds, units, and clickable source lines when they help the user understand the finding. Summarize secondary warnings instead of dumping logs. During longer work, report what has been learned and what remains uncertain. Reserve detailed tracebacks and iteration tables for when they are useful or requested.
 
-Run the collector once in a fresh process:
+## Stay focused
 
-```text
-<selected-python> <skill-directory>/scripts/collect_diagnostics.py <flowsheet> --output <temporary-report>.json --quiet
-```
+- Each additional check should answer a specific question. Reuse applicable evidence and documentation already checked. Repeat an unchanged run only for a stated reason, such as testing an intermittent failure.
+- When checks stop producing useful evidence, summarize what was tried and what remains unknown before proposing a broader investigation. Do not continue speculative fixes or chase unrelated warnings.
+- Stop when the requested outcome is satisfied or the user asks to stop. If the next action needs missing input or expanded scope, explain the specific need and wait.
 
-The collector must execute the full registered sequence, capture solver output internally, retain partial model state after a failure, and run:
+## Fix and verify
 
-- `report_structural_issues()` whenever a model exists;
-- `report_numerical_issues()` for a completed model;
-- `display_variables_with_none_value_in_activated_constraints()` and `display_variables_at_or_outside_bounds()` for a partial model.
+Connect a proposed correction to the observed problem and expected improvement. Make edits only within the user's authorization, preserving unrelated work. Do not invent physical values or change installed libraries as an implicit flowsheet fix. Reuse authorization already given rather than asking repeatedly.
 
-Use `diagnostics.evidence_scope` to distinguish a completed model from a partial model retained after a failed run.
+After a change, verify the original issue in a comparable model state and report what improved, remained unresolved, or could not be checked. State which later stages were not verified. One successful solve or a missing warning from a skipped check does not establish overall success.
 
-Read the full JSON report, then remove the temporary file. Do not stop merely because a runner phase failed if diagnostic evidence or a partial model was retained.
+## Supporting resources
 
-For pasted IPOPT or DiagnosticsToolbox output, do not run a flowsheet merely to restate it. Interpret the pasted evidence and continue at Stage 2.
+Load only the resource needed for the current action. Consult linked external documentation for a specific uncertainty, not as a prerequisite to every diagnosis.
 
-## Stage 2  explain the important results
-
-Read `references/ipopt-guide.md` when a structured solver result or positively identified IPOPT log exists. Read `references/diagnostics-guide.md` for DiagnosticsToolbox output.
-
-Announce:
-
-> Stage 2 — here is what I found.
-
-Use this user-facing format:
-
-```text
-Stage 2: what happened.
-
-Solver output:
-[exact EXIT line, or exact structured status and termination condition]
-What this means: [one plain-English sentence]
-
-Main issue:
-[highest-priority component or WARNING line]
-What this means: [one plain-English sentence]
-Fix: [one short sentence describing the next action]
-Source: [clickable flowsheet source line when available]
-
-Other findings:
-[one brief sentence summarizing lower-priority warnings]
-
-[N] minor cautions — fix the warnings first.
-```
-
-For the main issue use exactly the labels `What this means:` and `Fix:`. Focus on variables, constraints, values, and code. Avoid chemistry explanations and unnecessary numerical-method terminology. Order findings using the priority in `references/diagnostics-guide.md`, not merely the order in which the reports printed them. Summarize secondary findings in one sentence unless the user asks for details.
-
-Show only information needed for the next decision. Do not show IPOPT iteration tables, full model statistics, full tracebacks, constraint-violation dumps, environment discovery, or raw caution details unless the user asks.
-
-If no IPOPT result exists, say:
-
-```text
-Solver output:
-No IPOPT result was produced because the flowsheet stopped during [phase or step].
-What this means: The run did not reach the main solve.
-```
-
-Then explain the available DiagnosticsToolbox warnings from the retained model. Label partial-model evidence clearly. Do not present partial structural warnings as the original root cause without confirming evidence.
-
-When the numerical report or partial-model bounds check identifies a fixed variable outside its bounds, prioritize that explicit value-and-bounds finding over missing-value output, structural artifacts, or potential evaluation errors. Inspect the flowsheet source for the matching specification.
-
-## Stage 3 one next step
-
-If the collected evidence already identifies a component and current violation, do not ask to run another diagnostic method. Inspect the matching source specification and continue to the fix question.
-
-Announce:
-
-> Stage 3 — next step.
-
-Prefer the exact method named by the installed DiagnosticsToolbox report. If multiple methods are listed, apply the priority in `references/diagnostics-guide.md` and choose the method most likely to identify the component behind the highest-priority warning. Verify the exact method on the installed object and inspect its signature before suggesting it.
-
-When more diagnostic detail is needed, ask in this format and then stop:
-
-```text
-I need to identify [plain-English target].
-Can I run dt.<method>() to [one short plain-English description]?
-```
-
-Do not run multiple follow-ups or present a menu.
-
-If the user agrees, run the collector in a fresh process with the exact method:
-
-```text
-<selected-python> <collector> <flowsheet> --follow-up <method> --output <temporary-report>.json --quiet
-```
-
-Show only relevant component lines using the same three-line explanation style. If the method was not suggested by the current report, is unavailable, or requires unsupported arguments, do not substitute a fuzzy match; explain the limitation.
-
-## Fix and verification loop
-
-Propose a change only after the evidence identifies a component and an expected improvement. Offer:
-
-```text
-Want me to fix this, or will you do it?
-- If I fix it: I will make the change and re-check.
-- If you fix it: make the change and tell me when it is ready; I will inspect and re-check it.
-```
-
-Do not invent a replacement value. For a fixed value outside its bounds, show the current value, allowed range, and matching flowsheet specification, then ask the user how they want to correct it.
-
-When a value must be supplied, ask one combined question: what value should replace the invalid value, and should Codex make the change and rerun or will the user change it?
-
-Only edit files the user placed in scope. Never edit installed IDAES, Pyomo, IPOPT, property-package, or runner source as a flowsheet fix unless the user explicitly expands scope.
-
-After any approved change:
-
-1. Announce `Re-checking the flowsheet after the change...`.
-2. Preserve unrelated edits.
-3. Run the complete flowsheet again in a fresh process.
-4. Say whether the original issue is fixed.
-5. Compare solver termination, structural warnings, numerical warnings, and the original component finding.
-6. Classify the result as resolved, improved, unchanged, worsened, or not comparable.
-7. Continue to the next issue only when needed. Do not make another change silently.
-
-## Stopping conditions
-
-Stop and summarize when:
-
-- IPOPT reports a successful termination and DiagnosticsToolbox has no warnings;
-- all warnings are resolved and only cautions remain;
-- the next change is outside the authorized flowsheet scope;
-- the same warning remains after two verified fix attempts and the user does not want deeper investigation;
-- the user asks to stop.
-
-Do not chase cautions automatically.
-
-## Resources
-
-- `references/evidence-routing-guide.md`: distinguish full-run evidence, partial-run evidence, and pasted output.
-- `references/ipopt-guide.md`: translate common IPOPT results and choose the next diagnostic check.
-- `references/diagnostics-guide.md`: translate DiagnosticsToolbox warnings and map them to focused methods.
-- `references/step-runner-guide.md`: collector execution, presentation contract, fix loop, and final summaries.
-- `scripts/collect_diagnostics.py`: deterministic full-run evidence collector and focused follow-up runner.
+| Resource | When to use it |
+|---|---|
+| [Execution guide](references/execution-guide.md) | Collecting fresh evidence, selecting execution scope, or reproducing a focused check. |
+| [DiagnosticsToolbox guide](references/diagnostics-guide.md) | Interpreting structural or numerical findings and selecting a relevant diagnostic method. |
+| [IPOPT guide](references/ipopt-guide.md) | Interpreting identified IPOPT results or logs. |
+| [Collector](scripts/collect_diagnostics.py) | Execute to gather runtime evidence. Its implementation does not need to be read for routine use. |

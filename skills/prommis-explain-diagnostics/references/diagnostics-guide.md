@@ -5,185 +5,66 @@ University of California, through Lawrence Berkeley National Laboratory, et al. 
 Please see the files COPYRIGHT.md and LICENSE.md for full copyright and license information.
 -->
 
-# DiagnosticsToolbox Guide
+# DiagnosticsToolbox guide
 
-Use the installed DiagnosticsToolbox report to explain what is wrong and choose one focused next step. Preserve the report's exact warning text, tolerance, and suggested method names.
+Use this guide to interpret DiagnosticsToolbox findings and choose a relevant check. Read the section needed for the current finding. Preserve exact component names, warning text, values, units, bounds, and reported tolerances.
 
-## Standard sequence
+## Match the check to the model state
 
-For a completed model:
+- Structural checks examine equations, variables, and units without requiring a solved model. Start with `report_structural_issues()` when investigating model structure, and reconsider structure after a model change.
+- IDAES recommends resolving structural issues before numerical analysis. `report_numerical_issues()` needs at least a partial solution and usable variable values. Completion of the Python run alone does not establish those conditions.
+- A retained model after failure is not necessarily a partial solution. Missing values, unfinished specifications, and temporary initialization fixes can affect its findings.
+- Focused missing-value and bounds checks can describe the available state when a full numerical report is unsuitable. They do not prove the model is feasible or fully initialized.
+- Read the collector's `diagnostics.evidence_scope`, report statuses, and actual output. A skipped or failed report does not mean there are no issues. A reporting exception does not, by itself, justify changing model equations.
 
-```python
-from idaes.core.util import DiagnosticsToolbox
+The collector chooses automatic checks from the available evidence. Use its existing output before requesting another run. Diagnose a failure in the diagnostic tool separately from the model findings it managed to produce.
 
-dt = DiagnosticsToolbox(model)
-dt.report_structural_issues()
-dt.report_numerical_issues()
-```
+## Interpret common findings
 
-For a partial model retained after a failed run:
+These are explanations and possible checks, not a list to run in full. Method availability and suggestions depend on the installed IDAES version.
 
-```python
-dt = DiagnosticsToolbox(model)
-dt.report_structural_issues()
-dt.display_variables_with_none_value_in_activated_constraints()
-dt.display_variables_at_or_outside_bounds()
-```
+| Finding | Plain meaning | Relevant next check |
+|---|---|---|
+| Nonzero degrees of freedom | The counts of unfixed variables and active equality constraints do not balance. Whether this is expected depends on the model stage. | Check the intended specifications and optimization decisions before changing `.fix()` calls. |
+| Structural singularity | The variable-equation connections contain an under-defined or over-defined part. The report alone does not prove that equations contradict each other. | Inspect the reported sets using `display_underconstrained_set()` or `display_overconstrained_set()` when suggested. |
+| Inconsistent units | An expression combines incompatible units. | Use `display_components_with_inconsistent_units()` when suggested, then inspect the expression and conversions. |
+| Missing values | A variable has no assigned value. This can be expected during construction but may prevent later evaluation. | Read `display_variables_with_none_value_in_activated_constraints()` output and check where the value should be supplied. |
+| Variables at or outside bounds | Current values touch or exceed their limits under the report's tolerance. | Read `display_variables_at_or_outside_bounds()` output. Distinguish a fixed value outside its bounds from a free variable at a valid bound. |
+| Variables near bounds | Values are close to limits that may be intentional. | Use `display_variables_near_bounds()` when relevant. Check whether the bound is intended before proposing a change. |
+| Potential evaluation errors | Allowed values may lead to invalid calculations, such as division by zero. This is not proof that the current evaluation failed. | Use `display_potential_evaluation_errors()` when suggested and inspect the implicated expression and values. |
+| Large residuals | Current variable values do not satisfy some equations closely enough. | Use `display_constraints_with_large_residuals()` when suggested. Check the state and related findings before treating the residual as the cause. |
+| Extreme values or scaling issues | Value magnitudes or equation sensitivities may make the numerical problem difficult. | Use the report's suggested value or Jacobian check. Judge magnitudes in context and avoid universal scaling factors. |
+| Near-parallel constraints | Two equations behave similarly near the current state. | Use `display_near_parallel_constraints()` when suggested. Confirm redundancy before deactivating an equation. |
 
-Label the focused results as partial-model evidence. Do not run the full numerical report on an unfinished model.
+## Degrees of freedom and optimization
 
-Use the normal review order: degrees of freedom, structural issues, unit consistency, bounds, then other numerical warnings. On a partial model, do not let broad structural artifacts outrank an explicit current violation that identifies a component, value, and bounds. After any model change, start again with the structural report.
+For a square simulation model, positive degrees of freedom can indicate missing specifications and negative degrees of freedom can indicate excess specifications. Counts alone do not identify which specification is wrong or establish that the model is well posed.
 
-## Severity
+An optimization model may deliberately leave decision variables free. Do not fix them simply to remove a degrees-of-freedom warning. Confirm the intended stage and, when needed, examine the underlying square simulation with meaningful specifications. Any model change must preserve the intended problem.
 
-- **WARNING:** important issue to understand before trusting the run.
-- **Caution:** condition worth checking, but it may be intentional and does not automatically block the flowsheet.
+## Choose the next useful check
 
-Show each warning. Show only the number of cautions unless the user asks to investigate them.
+- Prioritize evidence connected to the user's question and the operation that failed. Structural or unit problems usually deserve attention before interpreting downstream numerical symptoms.
+- A current component finding, such as an invalid fixed value involved in the failure, can be more useful than a broad warning from unfinished state. Verify the connection rather than treating a warning order as proof of cause.
+- If the report already identifies the component and relevant value, inspect its source specification instead of repeating a diagnostic merely to obtain the same finding.
+- Otherwise, choose the report-suggested method most likely to distinguish the remaining explanations. Explain what it would establish.
+- The collector's `--follow-up` accepts an exact suggested method callable without required arguments. If it cannot perform the needed check, state the limitation rather than substituting a similar name or claiming the check ran.
 
-## Warning translations and next checks
+Use installed method documentation when a signature or meaning is uncertain. Reuse a method already verified for the same environment instead of inspecting it again on every follow-up.
 
-### Degrees of Freedom is not zero
+## Explain findings without overstating them
 
-```text
-What this means: The model has too many or too few fixed values or active equations.
-Fix: Identify the unmatched variables or equations before solving.
-```
+Lead with the main relevant finding and summarize secondary warnings. Include the component, current value, allowed range, and source location when they help explain the issue.
 
-- Positive DOF: inspect missing specifications or `.fix()` calls.
-- Negative DOF: inspect extra `.fix()` calls or redundant constraints.
-- Follow the report's suggested under/over-constrained-set method when present.
+Distinguish warnings that need investigation from cautions that may describe intentional behavior. Do not dismiss a caution that is relevant to the failure, or expand the task to investigate every caution automatically.
 
-### Structural singularity
+For an invalid fixed value, show the value and bounds and inspect the source specification. Do not invent a replacement physical value or loosen bounds just to suppress a warning. Ask for missing physical intent when it affects the correction.
 
-```text
-What this means: Some equations conflict while other variables are not uniquely controlled.
-Fix: Locate the over-constrained and under-constrained sets and correct the extra and missing relationships.
-```
+Separate confirmed observations from suspected causes. After an approved correction, compare the original finding in a comparable model state. A missing warning from a skipped report or an earlier stopping point is not evidence that the issue was fixed.
 
-Typical focused methods, when named by the report and present in the installed API:
+## Sources
 
-- `display_overconstrained_set()`
-- `display_underconstrained_set()`
+Consult these for a specific question rather than loading them before every explanation:
 
-### Potential evaluation errors
-
-```text
-What this means: Some calculations can receive invalid values, such as division by zero or a logarithm of a nonpositive number.
-Fix: Locate those expressions and check the values and bounds used by them.
-```
-
-Focused method: `display_potential_evaluation_errors()`.
-
-### Variables at or outside bounds
-
-```text
-What this means: One or more variables are at or beyond their allowed range.
-Fix: Identify the variables and correct an invalid fixed value, operating condition, or bound.
-```
-
-Focused method: `display_variables_at_or_outside_bounds()`.
-
-When the focused output identifies a fixed variable outside its bounds:
-
-- show the component name, current value, and allowed range;
-- inspect the matching flowsheet specification;
-- do not invent a replacement value;
-- ask the user how they want to correct the specification.
-
-Prioritize a fixed variable outside its bounds over a free variable merely sitting at a bound.
-
-### Variables near bounds
-
-```text
-What this means: One or more variables are close to the edge of their allowed range.
-Fix: Check whether the operating condition or bound is intentionally tight.
-```
-
-Focused method: `display_variables_near_bounds()`.
-
-### Constraints with large residuals
-
-```text
-What this means: Some equations are not currently satisfied.
-Fix: Check bounds, invalid evaluations, and structural warnings first; residuals are often a symptom.
-```
-
-Focused method: `display_constraints_with_large_residuals()`.
-
-### Variables with extreme values
-
-```text
-What this means: Some variable values are much larger or smaller than the rest of the model.
-Fix: Confirm the values are expected, then check or add appropriate scaling in the flowsheet.
-```
-
-Focused method: `display_variables_with_extreme_values()`.
-
-### Poor scaling
-
-```text
-What this means: Some equations or variables operate on very different numerical scales.
-Fix: Locate the affected components and set scaling from representative values.
-```
-
-Use the exact scaling method recommended by the installed report. Do not invent a universal scaling factor.
-
-### Near-parallel or duplicate constraints
-
-```text
-What this means: Two equations may be providing nearly the same information.
-Fix: Confirm whether one constraint is redundant before deactivating anything.
-```
-
-Focused method: `display_near_parallel_constraints()` when recommended and available.
-
-### Unit consistency
-
-```text
-What this means: An expression combines quantities whose units are not compatible.
-Fix: Locate the component and correct the units or conversion in the flowsheet code.
-```
-
-Use the exact installed method suggested by the report.
-
-## Choosing one next step
-
-Prefer the methods printed under the report's `Suggested next steps` or `Next Steps`.
-
-For a completed model, use this priority:
-
-1. over/under-constrained sets for structural singularity or nonzero DOF;
-2. unit consistency;
-3. variables at/outside bounds;
-4. variables near bounds;
-5. potential evaluation errors;
-6. extreme values or scaling;
-7. large residuals;
-8. cautions only when the user asks.
-
-For a partial model, use the direct bounds-check output ahead of broad structural follow-ups when it shows a fixed variable outside its bounds. Treat missing values, free variables at a bound, residuals, and potential evaluation errors as lower priority than that confirmed current violation.
-
-Verify the exact method against the installed object:
-
-```python
-import inspect
-
-method = getattr(dt, method_name, None)
-signature = inspect.signature(method) if callable(method) else None
-documentation = inspect.getdoc(method) if callable(method) else None
-```
-
-Do not select a fuzzy name. Run only an exact report-suggested method that can be called without unsupported required arguments.
-
-## Focused output
-
-For each relevant component line use:
-
-```text
-[raw component line]
-What this means: [what the variable, constraint, or expression is doing]
-Fix: [one precise check or change]
-```
-
-Do not claim a partial-initialization warning is the original root cause until the focused output and source specification confirm it.
+- [IDAES model diagnostics workflow](https://idaes-pse.readthedocs.io/en/stable/explanations/model_diagnostics/index.html): structural checks, partial solutions, and the square-model foundation for optimization.
+- [DiagnosticsToolbox API](https://idaes-pse.readthedocs.io/en/stable/reference_guides/core/util/diagnostics/diagnostics_toolbox.html): method meanings and prerequisites. Use the installed version when its interface differs.

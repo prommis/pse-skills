@@ -1,232 +1,293 @@
 #!/usr/bin/env python3
-"""Statically validate the FlowsheetRunner structure in a generated file."""
+"""Check the current runner structure without importing or running the flowsheet.
+
+This checks the generated single-runner pattern and follows local helpers that
+receive the runner. Dynamic setup is reported as unverified. It does not prove
+execution order, model validity, or solver success.
+"""
 
 from __future__ import annotations
 
 import argparse
 import ast
-from collections import Counter
 from pathlib import Path
-import shutil
-import subprocess
 import sys
 from typing import Sequence
 
 
 class WrapperValidationError(ValueError):
-    """Raised when a generated flowsheet violates wrapper invariants."""
+    """A required part of the generated wrapper is missing or inconsistent."""
 
 
-def _is_name_main_test(node: ast.expr) -> bool:
-    """Return whether node represents ``__name__ == "__main__"``."""
-    if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+def _nodes(node):
+    """Visit expressions and statements, excluding nested definitions."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        return
+    yield node
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            yield from _nodes(child)
+
+
+def _assignments(node):
+    if isinstance(node, ast.Assign):
+        return node.targets, node.value
+    if isinstance(node, ast.AnnAssign):
+        return [node.target], node.value
+    return [], None
+
+
+def _qualified(node, imports):
+    if isinstance(node, ast.Name):
+        return imports.get(node.id, node.id)
+    if isinstance(node, ast.Attribute):
+        return _qualified(node.value, imports) + "." + node.attr
+    return ""
+
+
+def _main_guard(node):
+    if not isinstance(node, ast.If):
         return False
-    if not isinstance(node.ops[0], ast.Eq) or len(node.comparators) != 1:
+    test = node.test
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq) and len(test.comparators) == 1):
         return False
-
-    values = (node.left, node.comparators[0])
-    has_name = any(isinstance(value, ast.Name) and value.id == "__name__" for value in values)
-    has_main = any(
-        isinstance(value, ast.Constant) and value.value == "__main__"
-        for value in values
-    )
-    return has_name and has_main
+    values = (test.left, test.comparators[0])
+    return (any(isinstance(v, ast.Name) and v.id == "__name__" for v in values)
+            and any(isinstance(v, ast.Constant) and v.value == "__main__" for v in values))
 
 
-def _is_flowsheet_runner_call(node: ast.AST) -> bool:
-    """Return whether node calls a name ending in FlowsheetRunner."""
-    if not isinstance(node, ast.Call):
-        return False
-    function = node.func
-    if isinstance(function, ast.Name):
-        return function.id == "FlowsheetRunner"
-    return isinstance(function, ast.Attribute) and function.attr == "FlowsheetRunner"
-
-
-def _literal_steps(call: ast.Call) -> list[str]:
-    """Extract the explicit string sequence supplied as ``steps=``."""
-    keyword = next((item for item in call.keywords if item.arg == "steps"), None)
-    if keyword is None:
+def _standard_steps():
+    try:
+        from idaes_fi import Steps
+    except ImportError as error:
         raise WrapperValidationError(
-            "FlowsheetRunner must declare an explicit steps=(...) sequence"
-        )
-    if not isinstance(keyword.value, (ast.Tuple, ast.List)):
-        raise WrapperValidationError("FlowsheetRunner steps must be a literal tuple or list")
-
-    steps: list[str] = []
-    for item in keyword.value.elts:
-        if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
-            raise WrapperValidationError("Every FlowsheetRunner step must be a string literal")
-        steps.append(item.value)
-    return steps
+            "Cannot verify Steps constants. Use an interpreter with the current idaes_fi API."
+        ) from error
+    return {name: value for name, value in vars(Steps).items()
+            if not name.startswith("_") and isinstance(value, str)}
 
 
-def _decorated_steps(
-    tree: ast.Module, runner_name: str
-) -> list[tuple[str, str]]:
-    """Return ``(step_name, function_name)`` pairs for one runner."""
-    result: list[tuple[str, str]] = []
-    for node in tree.body:
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        for decorator in node.decorator_list:
-            if not isinstance(decorator, ast.Call):
-                continue
-            function = decorator.func
-            if not (
-                isinstance(function, ast.Attribute)
-                and function.attr == "step"
-                and isinstance(function.value, ast.Name)
-                and function.value.id == runner_name
-            ):
-                continue
-            if (
-                len(decorator.args) != 1
-                or not isinstance(decorator.args[0], ast.Constant)
-                or not isinstance(decorator.args[0].value, str)
-            ):
-                raise WrapperValidationError(
-                    f"Decorator on {node.name} must use one literal step name"
-                )
-            result.append((decorator.args[0].value, node.name))
-    return result
+def validate_source(source: str, filename: str, step_constants: dict[str, str] | None = None) -> list[str]:
+    """Return verification limitations, or raise for a missing/inconsistent structure.
 
-
-def _main_runs_runner(tree: ast.Module, runner_name: str) -> bool:
-    """Return whether the main guard calls ``runner.run_steps()``."""
-    for node in tree.body:
-        if not isinstance(node, ast.If) or not _is_name_main_test(node.test):
-            continue
-        for child in ast.walk(node):
-            if not isinstance(child, ast.Call):
-                continue
-            function = child.func
-            if (
-                isinstance(function, ast.Attribute)
-                and function.attr == "run_steps"
-                and isinstance(function.value, ast.Name)
-                and function.value.id == runner_name
-            ):
-                return True
-    return False
-
-
-def valid_step_names() -> set[str]:
-    """Read valid step names from the installed ``fi-steps`` command."""
-    executable = shutil.which("fi-steps")
-    if executable is None:
-        raise WrapperValidationError(
-            "fi-steps was not found in the selected runtime environment"
-        )
-    result = subprocess.run(
-        [executable, "--format", "text"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode != 0:
-        raise WrapperValidationError("fi-steps could not provide valid step names")
-    names = {line.strip() for line in result.stdout.splitlines() if line.strip()}
-    if not names:
-        raise WrapperValidationError("fi-steps returned no valid step names")
-    return names
-
-
-def validate_source(source: str, filename: str, allowed_steps: set[str]) -> None:
-    """Validate syntax and wrapper invariants without executing the file."""
+    step_constants optionally supplies the installed Steps attribute/value mapping
+    for callers testing without the modeling packages. Custom string names are valid.
+    """
     try:
         tree = ast.parse(source, filename=filename)
     except SyntaxError as error:
-        location = f"line {error.lineno}" if error.lineno else "unknown line"
         raise WrapperValidationError(
-            f"Python syntax error at {location}: {error.msg}"
+            f"Python syntax error at line {error.lineno}: {error.msg}"
         ) from error
 
-    runners: list[tuple[str, ast.Call]] = []
+    imports, constants, functions = {}, {}, {}
     for node in tree.body:
-        if not isinstance(node, (ast.Assign, ast.AnnAssign)):
-            continue
-        value = node.value
-        if value is None or not _is_flowsheet_runner_call(value):
-            continue
-        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+        if isinstance(node, ast.ImportFrom):
+            if (node.module or "").startswith("idaes_fi.structfs"):
+                raise WrapperValidationError("Legacy structfs import. Use the current idaes_fi runner API.")
+            for item in node.names:
+                imports[item.asname or item.name] = f"{node.module}.{item.name}"
+        elif isinstance(node, ast.Import):
+            for item in node.names:
+                imports[item.asname or item.name.split(".")[0]] = item.name if item.asname else item.name.split(".")[0]
+        elif isinstance(node, ast.FunctionDef):
+            functions[node.name] = node
+        targets, value = _assignments(node)
         for target in targets:
-            if isinstance(target, ast.Name):
-                runners.append((target.id, value))
+            if isinstance(target, ast.Name) and value is not None:
+                constants[target.id] = value
 
+    warnings = []
+
+    def resolve(node, seen=frozenset()):
+        if isinstance(node, ast.Name) and node.id in constants and node.id not in seen:
+            return resolve(constants[node.id], seen | {node.id})
+        return node
+
+    def step_name(node):
+        nonlocal step_constants
+        node = resolve(node)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Attribute) and _qualified(node.value, imports) in {
+            "idaes_fi.Steps", "idaes_fi.common.Steps", "idaes_fi.api.Steps"
+        }:
+            if step_constants is None:
+                step_constants = _standard_steps()
+            if node.attr not in step_constants:
+                raise WrapperValidationError(f"Unknown installed Steps constant: {node.attr}")
+            return step_constants[node.attr]
+        return None
+
+    runners = []
+    for node in tree.body:
+        targets, value = _assignments(node)
+        if isinstance(value, ast.Call) and _qualified(value.func, imports) in {
+            "idaes_fi.FlowsheetRunner", "idaes_fi.api.FlowsheetRunner"
+        }:
+            names = [t.id for t in targets if isinstance(t, ast.Name)]
+            if len(names) != 1:
+                raise WrapperValidationError("Assign the generated runner to one module-level name.")
+            runners.append((names[0], value, node.lineno))
     if len(runners) != 1:
         raise WrapperValidationError(
-            f"Expected exactly one FlowsheetRunner assignment; found {len(runners)}"
+            f"This checker expects one module-level runner in a generated file, found {len(runners)}. "
+            "Other layouts require separate verification."
         )
+    runner_name, constructor, runner_line = runners[0]
+    steps_node = next((k.value for k in constructor.keywords if k.arg == "steps"), None)
+    if steps_node is None and constructor.args:
+        steps_node = constructor.args[0]
+    if steps_node is None:
+        raise WrapperValidationError("FlowsheetRunner must declare explicit steps.")
+    steps_node = resolve(steps_node)
+    declared = None
+    if isinstance(steps_node, (ast.Tuple, ast.List)):
+        declared = [step_name(item) for item in steps_node.elts]
+        if not declared:
+            raise WrapperValidationError("The generated wrapper must declare at least one step.")
+        if None in declared:
+            warnings.append("Some declared step names are dynamic and could not be verified.")
+    else:
+        warnings.append("The declared step sequence is dynamic and could not be verified.")
 
-    runner_name, runner_call = runners[0]
-    runner_steps = _literal_steps(runner_call)
-    decorated = _decorated_steps(tree, runner_name)
-    decorated_names = [step for step, _function in decorated]
+    registration = []
+    guards = []
+    for node in tree.body:
+        targets, value = _assignments(node)
+        for target in targets:
+            if (isinstance(target, ast.Attribute) and target.attr == "main"
+                    and isinstance(target.value, ast.Name) and target.value.id == runner_name):
+                registration.append((value, node.lineno))
+        if _main_guard(node):
+            # Only the true branch is the script entry point.
+            for statement in node.body:
+                for child in _nodes(statement):
+                    if (isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute)
+                            and isinstance(child.func.value, ast.Name)
+                            and child.func.value.id == runner_name
+                            and child.func.attr == "run_flowsheet"):
+                        guards.append(node.lineno)
+    if len(registration) != 1:
+        raise WrapperValidationError(f"Assign {runner_name}.main once at module level.")
+    entry, registration_line = registration[0]
+    if not guards:
+        raise WrapperValidationError(f'__main__ guard must call {runner_name}.run_flowsheet().')
+    if runner_line >= registration_line or registration_line >= min(guards):
+        raise WrapperValidationError("Create and register the runner before the script entry point.")
+    if not isinstance(entry, ast.Name) or entry.id not in functions:
+        raise WrapperValidationError("Cannot statically verify runner.main. Use a module-level function or verify it separately.")
+    main_function = functions[entry.id]
+    if main_function.lineno >= registration_line:
+        raise WrapperValidationError("Define the main function before assigning it to the runner.")
+    parameters = main_function.args.posonlyargs + main_function.args.args
+    if not parameters:
+        raise WrapperValidationError("The main function must accept the runner as its first positional argument.")
 
-    duplicate_runner = sorted(
-        name for name, count in Counter(runner_steps).items() if count > 1
-    )
-    duplicate_decorated = sorted(
-        name for name, count in Counter(decorated_names).items() if count > 1
-    )
-    if duplicate_runner:
-        raise WrapperValidationError(
-            "Duplicate runner steps: " + ", ".join(duplicate_runner)
-        )
-    if duplicate_decorated:
-        raise WrapperValidationError(
-            "Duplicate decorated steps: " + ", ".join(duplicate_decorated)
-        )
+    visited, begun = set(), set()
+    model_assigned = False
+    uncertain_helpers = False
+    dynamic_steps = False
 
-    invalid = sorted(set(decorated_names) - allowed_steps)
-    if invalid:
-        raise WrapperValidationError("Invalid Inspector step names: " + ", ".join(invalid))
+    def inspect_function(function, aliases):
+        nonlocal model_assigned, uncertain_helpers, dynamic_steps
+        key = (function.name, tuple(sorted(aliases)))
+        if key in visited:
+            return
+        visited.add(key)
+        aliases = set(aliases)
+        nodes = [child for statement in function.body for child in _nodes(statement)]
+        for node in nodes:
+            targets, value = _assignments(node)
+            for target in targets:
+                if isinstance(target, ast.Name) and isinstance(value, ast.Name) and value.id in aliases:
+                    aliases.add(target.id)
+                if (value is not None and isinstance(target, ast.Attribute) and target.attr == "model"
+                        and isinstance(target.value, ast.Name) and target.value.id in aliases):
+                    model_assigned = True
+            if not isinstance(node, ast.Call):
+                continue
+            method = node.func
+            if (isinstance(method, ast.Attribute) and isinstance(method.value, ast.Name)
+                    and method.value.id in aliases):
+                if method.attr in {"step", "run_steps"}:
+                    raise WrapperValidationError(f"Legacy runner method {method.attr}. Use step_begin and run_flowsheet.")
+                if method.attr == "step_begin":
+                    argument = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "name"), None)
+                    if argument is None:
+                        raise WrapperValidationError("step_begin requires a step name.")
+                    name = step_name(argument)
+                    if name is None:
+                        dynamic_steps = True
+                    else:
+                        begun.add(name)
+            helper = functions.get(method.id) if isinstance(method, ast.Name) else None
+            passed = [arg for arg in node.args] + [k.value for k in node.keywords]
+            passes_runner = any(isinstance(arg, ast.Name) and arg.id in aliases for arg in passed)
+            if helper is not None:
+                params = helper.args.posonlyargs + helper.args.args
+                helper_aliases = {runner_name} - {param.arg for param in params}
+                for param, arg in zip(params, node.args):
+                    if isinstance(arg, ast.Name) and arg.id in aliases:
+                        helper_aliases.add(param.arg)
+                for keyword in node.keywords:
+                    if keyword.arg and isinstance(keyword.value, ast.Name) and keyword.value.id in aliases:
+                        helper_aliases.add(keyword.arg)
+                inspect_function(helper, helper_aliases)
+            elif passes_runner:
+                uncertain_helpers = True
 
-    missing_from_runner = sorted(set(decorated_names) - set(runner_steps))
-    missing_decorator = sorted(set(runner_steps) - set(decorated_names))
-    if missing_from_runner:
-        raise WrapperValidationError(
-            "Decorated steps missing from runner sequence: "
-            + ", ".join(missing_from_runner)
-        )
-    if missing_decorator:
-        raise WrapperValidationError(
-            "Runner entries without decorated functions: "
-            + ", ".join(missing_decorator)
-        )
+    inspect_function(main_function, {runner_name, parameters[0].arg})
+    if uncertain_helpers:
+        warnings.append("Runner use in external or dynamic helpers requires runtime verification.")
+    if dynamic_steps:
+        warnings.append("Dynamic step_begin names require runtime verification.")
+    if not model_assigned:
+        if uncertain_helpers:
+            warnings.append("Model assignment could not be verified in the inspected functions.")
+        else:
+            raise WrapperValidationError("Missing runner.model assignment in main or its reachable local helpers.")
+    if not begun and not dynamic_steps and not uncertain_helpers:
+        raise WrapperValidationError("Missing step_begin call in main or its reachable local helpers.")
+    if declared is not None:
+        known = set(declared) - {None}
+        undeclared = begun - known
+        if undeclared and None not in declared:
+            raise WrapperValidationError("Started steps missing from runner.steps: " + ", ".join(sorted(undeclared)))
+        unused = known - begun
+        if unused:
+            if dynamic_steps or uncertain_helpers:
+                warnings.append("Could not confirm step_begin calls for: " + ", ".join(sorted(unused)))
+            else:
+                raise WrapperValidationError("Declared steps without reachable step_begin calls: " + ", ".join(sorted(unused)))
+    return warnings
 
-    if not _main_runs_runner(tree, runner_name):
-        raise WrapperValidationError(
-            f'__main__ guard must call {runner_name}.run_steps()'
-        )
 
-
-def validate_file(path: Path) -> None:
-    """Validate one UTF-8 Python flowsheet file."""
-    if not path.is_file():
-        raise WrapperValidationError(f"File not found: {path}")
+def validate_file(path: Path) -> list[str]:
     try:
-        source = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as error:
-        raise WrapperValidationError(f"File is not valid UTF-8: {path}") from error
-    validate_source(source, str(path), valid_step_names())
+        source = path.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as error:
+        raise WrapperValidationError(f"Cannot read {path}: {error}") from error
+    return validate_source(source, str(path))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(
-        description="Statically validate a generated FlowsheetRunner wrapper."
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path, help="Generated Python flowsheet")
     args = parser.parse_args(argv)
-
     try:
-        validate_file(args.file)
+        warnings = validate_file(args.file)
     except WrapperValidationError as error:
         print(f"Wrapper validation failed: {error}", file=sys.stderr)
         return 1
-
-    print(f"Wrapper validation passed: {args.file}")
+    for warning in warnings:
+        print(f"Unverified: {warning}")
+    if warnings:
+        print("Wrapper validation incomplete. Resolve the unverified items or check them at runtime.")
+        return 2
+    print(f"Static wrapper checks passed: {args.file}")
+    print("The flowsheet was not executed. Step ordering, model state, and solver results need runtime checks.")
     return 0
 
 
